@@ -30,11 +30,18 @@ namespace NinjaTrader.NinjaScript.AddOns
 {
     public class TradoshiExporter : NinjaTrader.NinjaScript.AddOnBase
     {
+        // Version envoyée à CHAQUE envoi : c'est le seul moyen de savoir, côté Tradoshi,
+        // qui tourne sur quelle version — et de distinguer « ce trader n'a pas encore
+        // tradé » de « son add-on n'a jamais démarré ». À incrémenter à chaque livraison.
+        private const string VERSION = "1.2.0";
+
         private string endpointUrl;
         private string pushToken;
+        private List<string> onlyAccounts;   // filtre facultatif (ligne accounts= de tradoshi.txt)
         private readonly HashSet<string> sent = new HashSet<string>();      // anti-doublon en session
         private readonly List<Account> hooked = new List<Account>();
         private DispatcherTimer connectTimer;
+        private DispatcherTimer accountTimer;
         private bool backfilled;
 
         protected override void OnStateChange()
@@ -61,11 +68,18 @@ namespace NinjaTrader.NinjaScript.AddOns
                 connectTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3) };
                 connectTimer.Tick += (o, e) => HookAccounts();
                 connectTimer.Start();
+                // Instantané de compte régulier : c'est lui qui prouve que la connexion
+                // est vivante quand le trader n'a encore passé aucun ordre, et qui tient
+                // le capital à jour dans Tradoshi entre deux trades.
+                accountTimer = new DispatcherTimer { Interval = TimeSpan.FromMinutes(5) };
+                accountTimer.Tick += (o, e) => PostAccounts();
+                accountTimer.Start();
                 HookAccounts();
             }
             else if (State == State.Terminated)
             {
                 if (connectTimer != null) { connectTimer.Stop(); connectTimer = null; }
+                if (accountTimer != null) { accountTimer.Stop(); accountTimer = null; }
                 foreach (Account a in hooked)
                 {
                     try { a.ExecutionUpdate -= OnExecutionUpdate; } catch { }
@@ -88,6 +102,16 @@ namespace NinjaTrader.NinjaScript.AddOns
                         endpointUrl = line.Substring(4).Trim();
                     else if (line.StartsWith("token=", StringComparison.OrdinalIgnoreCase))
                         pushToken = line.Substring(6).Trim();
+                    // Facultatif : « accounts=Sim101,APEX-12345 » restreint l'export à ces
+                    // comptes. Absent = TOUS les comptes NinjaTrader sont exportés, ce qui
+                    // est le bon défaut pour un trader qui n'en a qu'un.
+                    else if (line.StartsWith("accounts=", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var names = new List<string>();
+                        foreach (string n in line.Substring(9).Split(','))
+                            if (n.Trim().Length > 0) names.Add(n.Trim());
+                        if (names.Count > 0) onlyAccounts = names;
+                    }
                 }
             }
             catch (Exception ex) { Log("Tradoshi: lecture config impossible: " + ex.Message, LogLevel.Warning); }
@@ -101,6 +125,7 @@ namespace NinjaTrader.NinjaScript.AddOns
                 foreach (Account a in Account.All)
                 {
                     if (hooked.Contains(a)) continue;
+                    if (!Exported(a)) continue;
                     a.ExecutionUpdate += OnExecutionUpdate;
                     hooked.Add(a);
                 }
@@ -109,7 +134,49 @@ namespace NinjaTrader.NinjaScript.AddOns
             {
                 backfilled = true;
                 Backfill();
+                PostAccounts(); // même sans le moindre trade, la connexion doit se manifester
             }
+        }
+
+        // Ce compte doit-il être exporté ? Oui par défaut ; non s'il n'est pas dans la
+        // liste « accounts= » quand celle-ci existe.
+        private bool Exported(Account a)
+        {
+            if (onlyAccounts == null) return true;
+            foreach (string n in onlyAccounts)
+                if (string.Equals(n, a.Name, StringComparison.OrdinalIgnoreCase)) return true;
+            return false;
+        }
+
+        // Envoie l'état des comptes (nom, capital, P&L réalisé). Sans ça, un trader qui
+        // installe l'add-on et n'a pas encore tradé ne voit RIEN dans Tradoshi et croit
+        // que l'installation a échoué.
+        private void PostAccounts()
+        {
+            try
+            {
+                var parts = new List<string>();
+                lock (Account.All)
+                {
+                    foreach (Account a in hooked)
+                    {
+                        double cash = 0, realized = 0;
+                        try { cash = a.Get(AccountItem.CashValue, Currency.UsDollar); } catch { }
+                        try { realized = a.Get(AccountItem.RealizedProfitLoss, Currency.UsDollar); } catch { }
+                        var sb = new StringBuilder();
+                        sb.Append('{');
+                        sb.Append("\"name\":").Append(JsonStr(a.Name)).Append(',');
+                        sb.Append("\"cashValue\":").Append(JsonNum(cash)).Append(',');
+                        sb.Append("\"realizedPnl\":").Append(JsonNum(realized)).Append(',');
+                        sb.Append("\"currency\":\"USD\"");
+                        sb.Append('}');
+                        parts.Add(sb.ToString());
+                    }
+                }
+                if (parts.Count == 0) return;
+                Post("{\"addonVersion\":" + JsonStr(VERSION) + ",\"accounts\":[" + string.Join(",", parts) + "],\"executions\":[]}");
+            }
+            catch (Exception ex) { Log("Tradoshi: instantané de compte impossible (" + ex.Message + ").", LogLevel.Warning); }
         }
 
         // Envoi de tout l'historique connu (une seule fois au démarrage).
@@ -175,7 +242,12 @@ namespace NinjaTrader.NinjaScript.AddOns
         // POST {"executions":[...]} en tâche de fond (ne bloque jamais l'UI NinjaTrader).
         private void PostBatch(List<string> execJson)
         {
-            string body = "{\"executions\":[" + string.Join(",", execJson) + "]}";
+            Post("{\"addonVersion\":" + JsonStr(VERSION) + ",\"executions\":[" + string.Join(",", execJson) + "]}");
+        }
+
+        private void Post(string body)
+        {
+            if (string.IsNullOrEmpty(endpointUrl) || string.IsNullOrEmpty(pushToken)) return;
             ThreadPool.QueueUserWorkItem(_ =>
             {
                 try

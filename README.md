@@ -58,6 +58,19 @@ token=tsh_XXXXXXXXXXXX
 Your token identifies your Tradoshi account. Keep it private. It is shown only
 once in the app; if you lose it, delete the connection and create a new one.
 
+### Choosing which accounts to export (optional)
+
+By default **every account** visible in your NinjaTrader is exported (simulation,
+prop firm, live). Add an `accounts=` line to restrict it, using the exact names
+NinjaTrader shows, comma separated:
+
+```
+accounts=Sim101,APEX-123456
+```
+
+Without that line, everything is exported. That is the right setting if you only
+trade one account.
+
 ## How it works
 
 - Hooks `Account.ExecutionUpdate` on every account (`Account.All`), re-checking
@@ -72,9 +85,23 @@ once in the app; if you lose it, delete the connection and create a new one.
   server-side, so a restart or a replayed backfill inserts nothing new.
 - Sends on a background `ThreadPool` thread with TLS 1.2 and timeouts. It never
   blocks NinjaTrader.
+- Also posts an **account snapshot** at startup and every 5 minutes:
+  `{addonVersion, accounts:[{name, cashValue, realizedPnl, currency}], executions:[]}`.
+  This is what makes a brand-new connection visible in Tradoshi **before your
+  first trade** — without it, a correct installation looks exactly like a broken
+  one.
+- Every request carries `addonVersion`, so Tradoshi can tell an add-on that is
+  running from one that never started.
 
 Fills are paired into round-trip trades (entry/exit, fees, net result) by
 Tradoshi, using the same FIFO engine as its file import.
+
+## Changelog
+
+- **1.2.0** — reports its own version on every request.
+- **1.1.0** — sends an account snapshot (name, balance, realized P&L) even with
+  zero executions; optional `accounts=` filter.
+- **1.0.0** — first release: executions push + one-time backfill.
 
 ## Security
 
@@ -83,7 +110,7 @@ Tradoshi, using the same FIFO engine as its file import.
 - Your token is never stored in clear text on our side, only a hash of it.
 - Read-only by construction: the code contains no order-submission call.
 
-The whole thing is ~250 lines of C#. Read it before you install it.
+The whole thing is ~300 lines of C#. Read it before you install it.
 
 ## Support
 
